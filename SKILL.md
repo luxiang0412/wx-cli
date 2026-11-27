@@ -38,14 +38,16 @@ description: "wx-cli — 从本地微信数据库查询聊天记录、联系人�
 
 ## 安装
 
-源码仓库：[botiverse/wx-cli](https://github.com/botiverse/wx-cli)（当前 **private**）。
+源码仓库：[luxiang0412/wx-cli](https://github.com/luxiang0412/wx-cli)（当前 **private**）。
+Gitee 镜像：`git@gitee.com:luxiang0412/wx-cli.git`。
 
 ### 推荐：源码构建（需仓库读权限 + SSH）
 
 ```bash
-git clone git@github.com:botiverse/wx-cli.git && cd wx-cli
+git clone git@github.com:luxiang0412/wx-cli.git && cd wx-cli
+# 或镜像：git clone git@gitee.com:luxiang0412/wx-cli.git && cd wx-cli
 cargo build --release
-mkdir -p ~/.local/bin && cp target/release/wx ~/.local/bin/wx
+mkdir -p ~/.local/bin && rm -f ~/.local/bin/wx && cp target/release/wx ~/.local/bin/wx
 wx --version
 ```
 
@@ -60,8 +62,8 @@ cd /path/to/wx-cli && git pull && cargo build --release \
 
 ### 其他
 
-- 有 `gh` 权限时：`gh release download -R botiverse/wx-cli -p 'wx-macos-arm64' -O ~/.local/bin/wx`
-- **不要**依赖公开 npm `@jackwener/wx-cli`（registry 上可能是旧版本）
+- 有 `gh` 权限时：`gh release download -R luxiang0412/wx-cli -p 'wx-macos-arm64' -O ~/.local/bin/wx`
+- **不要**依赖公开 npm 旧包（`@jackwener/wx-cli`，registry 上是旧版本）
 - 匿名 curl `install.sh` 在 private 仓库下会 404
 
 ---
@@ -77,11 +79,23 @@ cd /path/to/wx-cli && git pull && cargo build --release \
 sudo wx init
 ```
 
-3. 若缺分片密钥（`unknown_shards` / 匹配数过低），加长 LLDB hook，并在等待期间点开相关聊天：
+3. 若缺分片密钥（`unknown_shards` / 匹配数过低），用**短窗口 + 跳过内存重扫**分批补：
 
 ```bash
-sudo wx key extract --hook-seconds 90
+sudo wx key extract --hook-seconds 60 --skip-scan
 ```
+
+窗口期内必须**真的在微信里操作**（hook 只在 DB 页被解密时才命中）：
+
+| 参数 | 作用 |
+|---|---|
+| `--skip-scan` | 跳过每轮 GB 级内存重扫；已有密钥会保留 —— 补冷分片必用 |
+| `--hook-seconds N` | 窗口上限；**N 秒无新 key 会提前 detach**（默认按窗口 1/4，最快 10s），不必手动中断 |
+| `--wait-for-wechat S` | 先等微信进程出现再 attach（冷启动：命令先挂着，再打开微信） |
+
+**写操作比读操作可靠**（读可能被 page cache 拦住，写必然解密+加密页）：给「文件传输助手」发一张图片 → `media_0`；发一条消息 → 对应 `message_N` 分片；收藏一条 → `favorite_fts`；通讯录/收藏搜索 → 对应 `_fts`。
+
+**hook 期间微信会卡顿**（SQLCipher 每页解密都命中断点），所以用 20~60 秒短窗口、按功能分轮，不要开 300 秒长窗口。
 
 `wx init` 会：检测数据目录 → 内存扫描 + LLDB hook 取 per-DB 密钥 → 写入 `~/.wx-cli/config.json` 与 `all_keys.json`。
 
@@ -108,7 +122,7 @@ wx doctor --json
 wx key list --json
 ```
 
-缺关键分片时**只**推荐：`sudo wx key extract --hook-seconds 90`（等待期间点开相关聊天）。不要循环 `init --force`。
+缺关键分片时**只**推荐：`sudo wx key extract --hook-seconds 60 --skip-scan`（窗口内按上面的操作清单逐类补）。不要循环 `init --force`。
 
 ---
 
@@ -177,7 +191,7 @@ wx search "会议" --in "工作群" --since 2026-01-01
 
 其中：
 
-- `status = possibly_stale_unknown_shards`：磁盘上出现 daemon 不认识的新 `message_N.db`，先跑 `sudo wx key extract --hook-seconds 90`
+- `status = possibly_stale_unknown_shards`：磁盘上出现 daemon 不认识的新 `message_N.db`，先跑 `sudo wx key extract --hook-seconds 60 --skip-scan`
 - `status = possibly_stale`：`session.db` 记录的最新时间明显领先于本次查到的最新消息，结果可能漏消息
 - `status = windowed`：这次查询本来就是窗口化/过滤后的局部视图，不应把它当作"全量最新状态"
 - `--with-meta`：额外返回 `per_shard_latest` / `cache_mode_per_shard`
@@ -365,6 +379,27 @@ CHAT 参数支持昵称、备注名、微信 ID，模糊匹配。不确定准确
 ```bash
 rm -rf ~/.wx-cli/cache/*     # 或 tmutil addexclusion ~/.wx-cli 排除备份
 ```
+
+---
+
+## 取钥之后的收尾（每次取钥都要做）
+
+```bash
+# 1) 恢复 SIP（恢复模式终端）→ 重启
+csrutil enable
+
+# 2) 校验：SIP 已开、关键分片齐全、无残留调试器
+csrutil status && wx doctor && pgrep -fl "lldb|debugserver"
+
+# 3) 权限收紧（新版本自动做，老版本手动）＋ 备份密钥
+chmod 700 ~/.wx-cli ~/.wx-cli/cache
+chmod 600 ~/.wx-cli/all_keys.json ~/.wx-cli/daemon.log ~/.wx-cli/cache/*
+cp ~/.wx-cli/all_keys.json <加密备份位置>/wx-cli-keys.backup.json
+```
+
+- `~/.wx-cli/cache/` 是**解密后的明文库**，不需要时 `rm -rf ~/.wx-cli/cache/*`，会按 mtime 自动重建；建议 `tmutil addexclusion ~/.wx-cli`
+- 日常命令不需要 `sudo`，也不依赖 `task_for_pid`
+- 详细权限模型与弹窗问题见 `docs/macos-permission-guide.md`
 
 ---
 

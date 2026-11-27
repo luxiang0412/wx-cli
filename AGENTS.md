@@ -28,7 +28,8 @@
 
 ## Push 规则
 
-- remote 名称：`origin` → `git@github.com:botiverse/wx-cli.git`（SSH）
+- remote 名称：`origin` → `git@github.com:luxiang0412/wx-cli.git`（SSH）
+- 镜像 remote：`gitee` → `git@gitee.com:luxiang0412/wx-cli.git`（按需 `git push gitee main`）
 - 不要使用已 DMCA 的 `jackwener/wx-cli`
 - 每次 commit 后立刻 push（默认分支 `main`）
 - 打 tag 用 `git tag vX.Y.Z && git push origin vX.Y.Z`
