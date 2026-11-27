@@ -328,3 +328,47 @@ codesign --force --deep --sign - /Applications/WeChat.app
 
 长期方向：
 - 这条副作用的真正修复是把 `wx init` 重新设计成 `safe → assisted → invasive fallback` 三层：默认不动 WeChat，只有在前两条都不可行时才走 ad-hoc 重签，并先打出完整副作用清单让用户显式确认。在那之前，这是已知 trade-off。
+
+---
+
+## 七、取钥之后的收尾清单
+
+取到密钥不等于收工，按顺序做完这几步再回到日常状态：
+
+```bash
+# 1) 恢复 SIP（恢复模式终端）
+csrutil enable
+# 重启
+
+# 2) 确认保护已开、密钥可用
+csrutil status                  # 期望 enabled
+wx doctor                       # 关键分片密钥 / SQLCipher 在线打开应全绿
+
+# 3) 收紧密钥与明文缓存权限（新版 wx 会自动设置，老版本手动补）
+chmod 700 ~/.wx-cli ~/.wx-cli/cache
+chmod 600 ~/.wx-cli/all_keys.json ~/.wx-cli/daemon.log ~/.wx-cli/cache/*
+
+# 4) 备份密钥（放加密位置，别进 git / 别进同步盘）
+cp ~/.wx-cli/all_keys.json  <加密备份位置>/wx-cli-keys.backup.json
+
+# 5) 可选：明文缓存不进 Time Machine
+tmutil addexclusion ~/.wx-cli
+```
+
+### 权限与暴露面速查
+
+| 路径 | 内容 | 建议权限 |
+|---|---|---|
+| `~/.wx-cli/` | 配置 + 密钥 + 缓存根目录 | `700` |
+| `~/.wx-cli/all_keys.json` | 各库 32-byte AES key（**等于库钥匙**） | `600`，不提交、不同步、不外发 |
+| `~/.wx-cli/cache/*.db` | **解密后的明文 SQLite** | `600`；不需要时 `rm -rf ~/.wx-cli/cache/*` 会按 mtime 自动重建 |
+| `~/.wx-cli/daemon.log` | 启动/缓存日志（不含消息正文） | `600` |
+
+### 验证收尾是否到位
+
+```bash
+csrutil status                                   # enabled
+pgrep -fl "lldb|debugserver"                     # 应为空
+ps -o pid,stat,comm= -p $(pgrep -x WeChat)       # STAT 不应带 X / T
+ls -ld ~/.wx-cli ~/.wx-cli/cache                 # drwx------
+```

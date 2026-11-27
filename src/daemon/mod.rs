@@ -59,6 +59,8 @@ async fn async_run() -> Result<()> {
     let cli_dir = config::cli_dir();
     tokio::fs::create_dir_all(&cli_dir).await?;
     tokio::fs::create_dir_all(config::cache_dir()).await?;
+    config::restrict_dir_permissions(&cli_dir);
+    config::restrict_dir_permissions(&config::cache_dir());
 
     let pid = std::process::id();
 

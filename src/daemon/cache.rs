@@ -102,6 +102,7 @@ impl DbCache {
         all_keys: HashMap<String, String>,
     ) -> Result<Self> {
         tokio::fs::create_dir_all(&cache_dir).await?;
+        config::restrict_dir_permissions(&cache_dir);
 
         let cache = DbCache {
             db_dir,
@@ -435,6 +436,7 @@ impl DbCache {
         if let Ok(json) = serde_json::to_string_pretty(&data) {
             let tmp = mtime_file.with_extension("json.tmp");
             if tokio::fs::write(&tmp, json).await.is_ok() {
+                config::restrict_file_permissions(&tmp);
                 let _ = tokio::fs::rename(&tmp, mtime_file).await;
             }
         }
@@ -543,6 +545,7 @@ impl DbCache {
                     std::fs::copy(&out_src, &tmp2).with_context(|| {
                         format!("复制缓存到 temp 失败: {}", out_src.display())
                     })?;
+                    config::restrict_file_permissions(&tmp2);
                     if wal_path2.exists() {
                         wal::apply_wal(&wal_path2, &tmp2, &key_copy)?;
                     }

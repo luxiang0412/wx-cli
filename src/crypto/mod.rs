@@ -148,6 +148,8 @@ pub fn full_decrypt(db_path: &Path, out_path: &Path, enc_key: &[u8; 32]) -> Resu
     }
 
     let mut output = std::fs::File::create(out_path)?;
+    // 解密产物是明文库，只给属主读写
+    crate::config::restrict_file_permissions(out_path);
     let total_pages = (file_size + PAGE_SZ - 1) / PAGE_SZ;
     let mut page_buf = vec![0u8; PAGE_SZ];
 

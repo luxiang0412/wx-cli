@@ -52,8 +52,11 @@ wx --version
 升级已有安装：
 
 ```bash
-cd /path/to/wx-cli && git pull && cargo build --release && cp target/release/wx ~/.local/bin/wx
+cd /path/to/wx-cli && git pull && cargo build --release \
+  && rm -f ~/.local/bin/wx && cp target/release/wx ~/.local/bin/wx
 ```
+
+> macOS 上直接 `cp` 覆盖同一路径的 ad-hoc 已签名二进制会被 AMFI 杀掉（`Killed: 9`），必须先 `rm` 再拷。
 
 ### 其他
 
@@ -349,12 +352,18 @@ CHAT 参数支持昵称、备注名、微信 ID，模糊匹配。不确定准确
 ## 数据文件位置
 
 ```
-~/.wx-cli/
-├── config.json       # 配置
-├── all_keys.json     # 数据库密钥（敏感，勿分享）
-├── daemon.sock       # Unix socket
-├── daemon.pid / .log
-└── cache/            # 解密后的数据库缓存
+~/.wx-cli/            # 目录 0700
+├── config.json       # 配置（0600）
+├── all_keys.json     # 数据库密钥（0600，敏感，勿分享/勿提交/勿同步）
+├── daemon.sock       # Unix socket（0600）
+├── daemon.pid / .log # 0600
+└── cache/            # 0700，**解密后的明文 SQLite**（0600）
+```
+
+`cache/` 里是明文库（内容与微信库等价），不需要时可以整个删掉，会按 mtime 自动重建：
+
+```bash
+rm -rf ~/.wx-cli/cache/*     # 或 tmutil addexclusion ~/.wx-cli 排除备份
 ```
 
 ---
@@ -367,8 +376,9 @@ CHAT 参数支持昵称、备注名、微信 ID，模糊匹配。不确定准确
 
 **是不是必须 ad-hoc 重签微信？**：默认不需要。只有 SSH / 无 GUI 且 attach 失败时才考虑，且有副作用。
 
-**微信重启后密钥失效 / 新分片没 key**：重新运行 `sudo wx key extract --hook-seconds 90`（微信必须正在运行；等待期间点开相关聊天）。
 **daemon 无响应**：`wx daemon stop` 后重新调用任意命令自动重启。
+
+**用 wx 会被微信 / 腾讯发现吗**：日常读取（`sessions` / `history` / `search` / `export`）不可感知——只读打开、不写出网流量，微信沙箱也看不到 `~/.wx-cli`；唯一可被检测的是取钥时的 LLDB attach（`P_TRACED` + 短暂卡顿）。微信 4.2 内存中不保留明文 AES key，说明有加固意识，但目前无主动检测/上报。详见 README「可感知性」章节。
 
 **找不到聊天**：用 `wx contacts --query` 确认昵称/备注名，或用微信 ID 直接查询。
 

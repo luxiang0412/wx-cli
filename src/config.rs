@@ -211,6 +211,32 @@ pub fn cache_dir() -> PathBuf {
     cli_dir().join("cache")
 }
 
+/// 把明文产物（解密库 / 密钥 / 日志）收紧到 0600。
+pub fn restrict_file_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+/// 把 `~/.wx-cli` / `cache` 目录收紧到 0700。
+pub fn restrict_dir_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
 pub fn mtime_file() -> PathBuf {
     cache_dir().join("_mtimes.json")
 }

@@ -74,8 +74,11 @@ cargo build --release
 ```bash
 git pull
 cargo build --release
+rm -f ~/.local/bin/wx          # 先删再拷，见下方说明
 cp target/release/wx ~/.local/bin/wx
 ```
+
+> **为什么先 `rm`**：macOS（SIP 开启时）会缓存路径对应的 ad-hoc 代码签名。直接 `cp` 覆盖同一路径下正在被替换的已签名二进制，再执行会得到 `Killed: 9`。先删除再拷贝（新 inode）即可正常执行；若已踩坑，`rm` 后重新 `cp` 一次就能恢复。
 
 <details>
 <summary>其他方式（需仓库权限 / 发布配置）</summary>
@@ -401,12 +404,12 @@ daemon 首次解密后将数据库和 mtime 持久化到 `~/.wx-cli/cache/`。�
 ```
 ~/.wx-cli/
 ├── config.json       # 配置
-├── all_keys.json     # 数据库密钥
+├── all_keys.json     # 数据库密钥（0600）
 ├── daemon.sock       # Unix socket
 ├── daemon.pid / .log
-└── cache/
+└── cache/            # 0700，明文解密缓存（0600）
     ├── _mtimes.json  # mtime 索引
-    └── *.db          # 解密后的数据库
+    └── *.db          # 解密后的数据库（明文，可随时删除，会按 mtime 重建）
 ```
 
 ---
@@ -424,15 +427,54 @@ macOS 取钥依赖微信的代码签名：**ad-hoc 包**在 SIP 开启时 `sudo`
 
 ---
 
+## 可感知性：微信能发现我在用 wx 吗
+
+分两层看：**微信客户端能否察觉**，以及**腾讯服务端能否察觉**。
+
+### 日常使用（`sessions` / `history` / `search` / `export`）
+
+| 行为 | 微信能否感知 | 说明 |
+|---|---|---|
+| 读 `db_storage` 下的 `.db` / `-wal` | ❌ | 只读打开 + `PRAGMA query_only`；共享锁与微信自身的读锁等价，不触发 checkpoint、不改 `-shm` |
+| 解密副本写入 `~/.wx-cli/cache/` | ❌ | 微信是 App Sandbox 应用，看不到 `~/.wx-cli` |
+| `all_keys.json` | ❌ | 同上，沙箱隔离 |
+| 常驻 `wx-daemon` 进程 | ⚠️ 理论可见 | `ps` 里能看到名为 `wx` 的进程；微信并无主动扫描进程列表的行为 |
+| 已读状态 / 未读回执 | ❌ 不会改变 | 工具只读，不写已读标记 |
+| 网络流量 | ❌ 无出网 | daemon 只走本机 Unix socket |
+
+### 取钥阶段（`wx init` / `wx key extract`）
+
+| 行为 | 可感知性 |
+|---|---|
+| `task_for_pid` + `mach_vm_read` 扫内存 | ❌ 内核层面无通知，目标进程无感 |
+| **LLDB hook（attach）** | ✅ 进程带 `P_TRACED`、被短暂挂起、异常端口被接管；期间微信会明显卡顿 |
+| 关闭 SIP | ✅ 全局状态（任何进程都能查），但这是系统状态而非 wx 的痕迹 |
+| attach 期间微信崩溃 | ⚠️ crashpad 上报可能带调试上下文 |
+
+因此：**只在取钥时开启 attach，取完立即结束并恢复 SIP**；不要长期挂着 hook 做日常查询。
+
+### 服务端
+
+本地读取不产生任何网络流量，服务端没有可用于判定“有人在读本地库”的信号；wx 也不接触通信协议，不存在异常登录/接口爬取这类行为特征。真正需要防的是**你自己泄露密钥**：`~/.wx-cli/all_keys.json` 等于本地微信库的钥匙。
+
+### 已知事实与边界
+
+- 微信 4.2（App Store 包）内存中**不保留明文 AES key**（实测扫 6.9 GB，二进制与 hex 形式均 0 命中），说明厂商有加固意识；目前没有面向本地读取工具的检测/上报逻辑。
+- 不保证未来版本：若加入反调试（`PT_DENY_ATTACH`、`P_TRACED` 检测、SIP 检测），取钥会先失败，但不会追溯历史使用。
+- 降低暴露面的用法：日常命令不加 `sudo`；不用 `wx watch` 长时间高频轮询；不把 `~/.wx-cli/` 放进 iCloud/Dropbox 等同步盘。
+
+---
+
 ## 常见问题
 
 | 问题 | 处理 |
 |------|------|
 | `meta.unknown_shards` / doctor 缺关键分片 | `sudo wx key extract --hook-seconds 90`，等待时打开相关聊天 |
-| `wx --version` 偏旧 | `git pull && cargo build --release && cp target/release/wx ~/.local/bin/wx` |
+| `wx --version` 偏旧 | `git pull && cargo build --release && rm -f ~/.local/bin/wx && cp target/release/wx ~/.local/bin/wx`（先 `rm`，否则 macOS 会 `Killed: 9`） |
 | 是否必须关 SIP？ | **看签名**：ad-hoc 包否；App Store / 官方 hardened 包是（临时关，取完立刻开） |
 | 是否必须 ad-hoc 重签微信？ | **默认否**；仅 SSH/无 GUI 且 attach 失败时考虑 |
 | daemon 无响应 | `wx daemon stop` 后任意查询会自动重启 |
+| 用 wx 会被微信 / 腾讯发现吗 | 日常读取不可感知，仅取钥时的 lldb attach 可被检测；详见 [可感知性](#可感知性微信能发现我在用-wx-吗) |
 
 ---
 
