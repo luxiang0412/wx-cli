@@ -193,17 +193,26 @@ pub fn cmd_key_set(db_name: &str, enc_key: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn cmd_key_extract(hook_seconds: Option<u64>) -> Result<()> {
+pub fn cmd_key_extract(
+    hook_seconds: Option<u64>,
+    skip_scan: bool,
+    wait_for_wechat: Option<u64>,
+) -> Result<()> {
     println!(
-        "提取密钥（内存扫描 + 可选 LLDB hook；推荐：{}）…",
+        "提取密钥（{} + 可选 LLDB hook；推荐：{}）…",
+        if skip_scan {
+            "跳过内存扫描"
+        } else {
+            "内存扫描"
+        },
         config::RECOMMENDED_KEY_EXTRACT
     );
     #[cfg(unix)]
     if unsafe { libc::geteuid() } != 0 {
         eprintln!(
-            "警告: 建议使用 {}，以便 task_for_pid 读取进程内存",
+            "警告: 建议使用 {}，以便 task_for_pid / LLDB hook 读取微信进程",
             config::RECOMMENDED_KEY_EXTRACT
         );
     }
-    super::init::cmd_init(true, hook_seconds)
+    super::init::cmd_init(true, hook_seconds, skip_scan, wait_for_wechat)
 }

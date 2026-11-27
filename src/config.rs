@@ -10,6 +10,10 @@ pub const RECOMMENDED_KEY_EXTRACT: &str = "sudo wx key extract --hook-seconds 90
 pub const RECOMMENDED_KEY_EXTRACT_HINT: &str =
     "sudo wx key extract --hook-seconds 90（等待期间在微信中打开相关聊天以捕获冷分片密钥）";
 
+/// 已有密钥、只补冷分片时的推荐命令。
+/// 与 `RECOMMENDED_KEY_EXTRACT` 的区别是 `--skip-scan`：跳过每轮 GB 级内存重扫。
+pub const RECOMMENDED_HOOK_FILL: &str = "sudo wx key extract --hook-seconds 60 --skip-scan";
+
 #[cfg(test)]
 mod recommended_cmd_tests {
     use super::*;
@@ -22,6 +26,13 @@ mod recommended_cmd_tests {
         assert!(RECOMMENDED_KEY_EXTRACT_HINT.contains(RECOMMENDED_KEY_EXTRACT)
             || RECOMMENDED_KEY_EXTRACT_HINT.starts_with("sudo wx key extract"));
         assert!(!RECOMMENDED_KEY_EXTRACT_HINT.contains("init --force"));
+    }
+
+    #[test]
+    fn recommended_hook_fill_skips_memory_scan() {
+        assert!(RECOMMENDED_HOOK_FILL.starts_with("sudo wx key extract"));
+        assert!(RECOMMENDED_HOOK_FILL.contains("--hook-seconds"));
+        assert!(RECOMMENDED_HOOK_FILL.contains("--skip-scan"));
     }
 }
 

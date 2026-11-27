@@ -37,6 +37,10 @@ pub struct ScanOptions<'a> {
     pub auto_hook: bool,
     /// 已有仍有效的密钥（避免已配齐时仍进入 hook）
     pub known: &'a [KeyEntry],
+    /// 跳过阶段 1 的进程内存扫描，直接用已知密钥 + LLDB hook。
+    ///
+    /// 补冷分片时每轮重扫 GB 级内存是纯浪费；已知密钥本身会与之合并。
+    pub skip_memory_scan: bool,
 }
 
 impl Default for ScanOptions<'static> {
@@ -48,21 +52,41 @@ impl Default for ScanOptions<'static> {
             hook_seconds: 0,
             auto_hook: true,
             known: &[],
+            skip_memory_scan: false,
         }
+    }
+}
+
+/// macOS: 等微信进程出现（先挂 hook 再启动微信的冷启动流程）。
+pub fn wait_for_wechat(timeout_secs: u64) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::wait_for_wechat_pid(timeout_secs).map(|_| ())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = timeout_secs;
+        anyhow::bail!("--wait-for-wechat 仅 macOS 可用")
     }
 }
 
 pub fn scan_keys_with_options(db_dir: &Path, opts: ScanOptions<'_>) -> Result<Vec<KeyEntry>> {
     #[cfg(target_os = "macos")]
-    return macos::scan_keys_with_options(db_dir, opts.hook_seconds, opts.auto_hook, opts.known);
+    return macos::scan_keys_with_options(
+        db_dir,
+        opts.hook_seconds,
+        opts.auto_hook,
+        opts.known,
+        opts.skip_memory_scan,
+    );
     #[cfg(target_os = "linux")]
     {
-        let _ = opts;
+        let _ = (opts.hook_seconds, opts.auto_hook, opts.known, opts.skip_memory_scan);
         return linux::scan_keys(db_dir);
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = opts;
+        let _ = (opts.hook_seconds, opts.auto_hook, opts.known, opts.skip_memory_scan);
         return windows::scan_keys(db_dir);
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -245,6 +269,42 @@ pub fn is_critical_missing_db(rel: &str) -> bool {
             | "message/message_fts.db"
             | "message/media_0.db"
     ) || n.starts_with("message/biz_message_")
+}
+
+/// 某个库缺密钥时，用户在微信里做什么才能让它被打开（进而被 LLDB hook 捕获）。
+pub fn trigger_hint(rel: &str) -> &'static str {
+    let n = rel.replace('\\', "/");
+    if is_chat_message_shard(&n) {
+        return "微信全局搜索一个常见字（如「的」「哈」）→ 点「查看更多 / 聊天记录」，再往下翻很久以前的会话";
+    }
+    match n.as_str() {
+        "message/media_0.db" => "在聊天里点开图片 / 视频 / 语音 / 文件",
+        "message/message_resource.db" => "点开聊天里的链接卡片 / 小程序卡片 / 表情包消息",
+        "message/message_fts.db" => "在微信里全局搜索一次任意关键词",
+        "message/weclaw.db" => "打开一次小程序或视频号",
+        "contact/contact_fts.db" => "打开「通讯录」，在搜索框里搜一个字",
+        "favorite/favorite_fts.db" => "打开「收藏」，搜索一次",
+        "emoticon/emoticon.db" => "打开聊天输入框的表情面板，来回切几页",
+        "hardlink/hardlink.db" => "在聊天里点开图片 / 文件（触发硬链接索引）",
+        "bizchat/bizchat.db" => "打开服务号 / 企业微信客服会话",
+        "solitaire/solitaire.db" => "打开小游戏入口（可选，不影响聊天）",
+        "third_app_icon/third_app_icon.db" => "打开小程序列表（图标缓存，不影响聊天）",
+        "sns/sns.db" => "打开一次朋友圈",
+        "head_image/head_image.db" => "打开几个会话让头像加载",
+        "session/session.db" => "正常启动微信即可（会话列表）",
+        "contact/contact.db" => "正常启动微信即可（联系人）",
+        _ => {
+            if n.starts_with("message/biz_message_") {
+                "打开服务号 / 公众号文章"
+            } else if n.starts_with("chatbot/") {
+                "打开微信 AI 搜索 / 元宝对话入口"
+            } else if n.starts_with("message/") {
+                "在微信里翻一翻聊天记录"
+            } else {
+                "在微信中打开对应功能（该库被打开后密钥才会出现在内存）"
+            }
+        }
+    }
 }
 
 /// 排序键：数字越小越优先展示 / 处理。

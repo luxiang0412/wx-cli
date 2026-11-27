@@ -60,55 +60,55 @@
 
 ### macOS 权限要求
 
-密钥提取需要调用 `task_for_pid()`，能否成功取决于**微信 App 的代码签名状态**：
+密钥提取需要调用 `task_for_pid()`，能否成功取决于 **微信 App 的代码签名 + SIP 状态**：
 
-- **Ad-hoc 签名**（如安装了防撤回补丁）：`sudo` 即可，SSH 也行
-- **Apple 官方签名**（有 Hardened Runtime）：需要本机 Terminal + sudo，SSH 不可行
+| 微信签名 | SIP | 结果 |
+|---|---|---|
+| Ad-hoc（装过防撤回等修改） | enabled / disabled | ✅ `sudo` 即可，SSH 也行 |
+| App Store / 官方签名（`flags=0x10000(runtime)`，无 `get-task-allow`） | **enabled** | ❌ `kr=5`；`sudo`、本机 Terminal、TCC「开发者工具」全都不能绕过 |
+| 同上 | **disabled** | ✅ `sudo` 即可（SSH 也行） |
 
 ```bash
-# 检查微信签名状态
+# 检查签名与 SIP
 codesign -dv /Applications/WeChat.app 2>&1 | grep -E "Signature|flags"
-# Ad-hoc: flags=0x2(adhoc) → sudo 直接可用
-# Apple:  flags=0x10000(runtime) → 需本机 Terminal 或先重签名
+csrutil status
+# ad-hoc + SIP 任意          → sudo 直接可用
+# runtime + SIP enabled      → 必须临时关 SIP（见下）
 ```
 
-如果需要 SSH 远程操作，可以重签名微信去掉 Hardened Runtime：
+官方签名的包要走通，只能临时关闭 SIP（不需要重签微信）：
+
 ```bash
-sudo codesign --force --deep --sign - /Applications/WeChat.app
-# 重启微信后 SSH sudo 即可提取密钥
+# 恢复模式终端：csrutil disable → 重启
+sudo wx init --hook-seconds 0                          # 纯内存扫描
+sudo wx key extract --hook-seconds 60 --skip-scan     # 补冷分片（可选）
+# 恢复模式终端：csrutil enable → 重启
 ```
+
+> 早期文档里的「官方签名 + 本机 Terminal 即可」在 macOS 27.2 + 微信 4.2（App Store 包）上实测**不成立**：内核直接拒绝 `task_for_pid`，与 TCC 授权无关。
 
 > 📖 完整的权限模型、SSH 配置、常见误区详见 [macOS 权限完全指南](macos-permission-guide.md)
 
 ### 新手操作步骤
 
-根据你的微信签名状态，选择对应方案：
-
 ```bash
-# 首先检查你的微信签名状态
+# 1) 看签名和 SIP
 codesign -dv /Applications/WeChat.app 2>&1 | grep -E "Signature|flags"
+csrutil status
 
-# 如果显示 Signature=adhoc, flags=0x2(adhoc)
-# → 恭喜！直接 sudo 即可，SSH 也行
-sudo ./find_all_keys_macos
+# 2a) ad-hoc：直接跑
+sudo wx init
 
-# 如果显示 Authority=..Apple.., flags 包含 runtime
-# → 需要本机 Terminal 操作，或者先重签名:
-sudo codesign --force --deep --sign - /Applications/WeChat.app
-# 然后重启微信，再用 sudo 提取密钥
+# 2b) 官方 runtime + SIP enabled：
+#     恢复模式 csrutil disable → 重启 → 保持微信登录运行 →
+#     sudo wx init --hook-seconds 0
+#     缺冷分片时：sudo wx key extract --hook-seconds 60 --skip-scan
+#     完成后恢复模式 csrutil enable → 重启
 ```
 
-### SSH 远程提取方案（需 ad-hoc 签名）
+### 远程 / 无 GUI 环境
 
-以下方法全部在 Apple 官方签名的微信上失败（经多台机器穷举验证）：
-- `sudo frida -p <pid>` → "unable to access process"
-- `lldb -p <pid>` → "non-interactive debug session"
-- `sudo gcore <pid>` → "insufficient privilege"
-- 自编译带 `com.apple.security.cs.debugger` entitlement 的 C 程序 → KERN_FAILURE=5
-- `vmmap`/`heap` → 只能看元数据，无法读内存内容
-- LaunchDaemon (root) / LaunchAgent (Aqua) / `launchctl asuser` → 全部失败
-- 修改 TCC.db → SIP 保护，`restricted` 标志，只读
-
+下表这些失败与「是不是 SSH」无关，根因是 **SIP 开启 + hardened runtime**；SIP 关闭后 SSH 里的 `sudo` 同样可以取钥：
 ### 实际操作步骤
 
 #### 方法 A: 使用 C 版扫描器（推荐，4.x）

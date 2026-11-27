@@ -6,7 +6,12 @@ use std::path::{Path, PathBuf};
 use crate::config;
 use crate::scanner::{self, KeyEntry, ScanOptions};
 
-pub fn cmd_init(force: bool, hook_seconds: Option<u64>) -> Result<()> {
+pub fn cmd_init(
+    force: bool,
+    hook_seconds: Option<u64>,
+    skip_scan: bool,
+    wait_for_wechat: Option<u64>,
+) -> Result<()> {
     // 查找 config.json
     let config_path = find_or_create_config_path();
 
@@ -37,7 +42,8 @@ pub fn cmd_init(force: bool, hook_seconds: Option<u64>) -> Result<()> {
                                 .collect();
                             println!(
                                 "[wx] 警告：磁盘上仍有 {} 个加密 DB 没有密钥（关键 {} 个，例如 {}）。\n\
-                                 运行 {} 重新提取，并在等待期间打开对应聊天以触发冷分片解密。",
+                                 补齐用：{}（已有密钥会保留，跳过重复内存扫描），\n\
+                                 等待期间按提示在微信里打开对应功能。",
                                 missing.len(),
                                 critical.len(),
                                 critical
@@ -46,7 +52,7 @@ pub fn cmd_init(force: bool, hook_seconds: Option<u64>) -> Result<()> {
                                     .or(missing.first())
                                     .map(|s| s.as_str())
                                     .unwrap_or(""),
-                                config::RECOMMENDED_KEY_EXTRACT
+                                config::RECOMMENDED_HOOK_FILL
                             );
                         }
                     }
@@ -74,9 +80,13 @@ pub fn cmd_init(force: bool, hook_seconds: Option<u64>) -> Result<()> {
     }
 
     // Step 2: 扫描密钥
+    if let Some(secs) = wait_for_wechat {
+        scanner::wait_for_wechat(secs)?;
+    }
     println!("扫描加密密钥…");
     let mut opts = ScanOptions {
         known: &existing_entries,
+        skip_memory_scan: skip_scan,
         ..ScanOptions::default()
     };
     if let Some(secs) = hook_seconds {
@@ -123,9 +133,16 @@ pub fn cmd_init(force: bool, hook_seconds: Option<u64>) -> Result<()> {
     }
     std::fs::write(&keys_file_path, serde_json::to_string_pretty(&keys_json)?)
         .context("写入 all_keys.json 失败")?;
+    let known_names: std::collections::HashSet<&str> =
+        existing_entries.iter().map(|e| e.db_name.as_str()).collect();
+    let new_matches = entries
+        .iter()
+        .filter(|e| !known_names.contains(e.db_name.as_str()))
+        .count();
     println!(
-        "成功保存 {} 个数据库密钥（本次新匹配 {}）",
+        "成功保存 {} 个数据库密钥（本次新匹配 {}，hook 阶段候选 {} 个）",
         entries.len(),
+        new_matches,
         scanned.len()
     );
     println!("密钥已保存: {}", keys_file_path.display());
@@ -153,17 +170,16 @@ pub fn cmd_init(force: bool, hook_seconds: Option<u64>) -> Result<()> {
                 scanner::format_db_size(m.size),
                 tag
             );
+            println!("      ↳ {}", scanner::trigger_hint(&m.rel));
         }
         if missing.len() > 12 {
             println!("  … 另有 {} 个", missing.len() - 12);
         }
-        if !critical.is_empty() {
-            println!(
-                "补齐关键分片：{}\n\
-                 等待期间请在微信中打开相关聊天/滚动历史，触发冷分片加载。",
-                config::RECOMMENDED_KEY_EXTRACT
-            );
-        }
+        println!(
+            "补齐（已有密钥会保留，跳过重复内存扫描）：{}\n\
+             等待期间按上面的提示在微信里打开对应功能。",
+            config::RECOMMENDED_HOOK_FILL
+        );
     }
 
     // Step 4: 保存 config.json
@@ -191,13 +207,12 @@ pub fn cmd_init(force: bool, hook_seconds: Option<u64>) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
         println!();
-        println!("[macOS] 说明：");
-        println!("  · SIP 无需关闭；wx-cli 不会自动 ad-hoc 重签 WeChat.app。");
         println!(
-            "  · 官网部分 4.x 包本身已是 ad-hoc，可直接用户态 LLDB hook，无需 sudo 重签。"
-        );
-        println!(
-            "  · 官方 Hardened Runtime 包：内存扫描请 sudo；补冷分片用 --hook-seconds。"
+            "[macOS] 说明：\n\
+             · App Store / 官方 Hardened Runtime 包（无 get-task-allow）在 SIP 开启时内核会拒绝\
+             task_for_pid 与 lldb attach，需临时 csrutil disable 才能取钥。\n\
+             · ad-hoc 包（装过防撤回等修改）无需关闭 SIP，直接用户态 LLDB hook 即可。\n\
+             · wx-cli 不会自动 ad-hoc 重签 WeChat.app。"
         );
     }
 

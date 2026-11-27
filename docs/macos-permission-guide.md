@@ -49,26 +49,29 @@ Authority=...Apple...
 
 **原因**: App Store 下载或官方 DMG 安装，未经修改。
 
-**权限要求**: `sudo` + 本机 GUI 终端 + TCC "开发者工具"授权。SSH **不可行**。
+**权限要求**: 取决于 **SIP 状态**，与是否 root / 是否本机 Terminal 无关：
 
-```
-taskgated 检查流程:
-  目标有 hardened runtime?
-    YES → 检查调用者的"负责应用"是否有 TCC DeveloperTool 授权
-          SSH 的负责应用是 sshd → 无法获得 TCC 授权 → 拒绝
-          Terminal.app 可以弹窗获得授权 → 允许
-    NO  → root (sudo) 即可 → 允许
-```
+| SIP | 结果 |
+|-----|------|
+| `enabled` | ❌ `task_for_pid` 返回 `kr=5`，lldb attach 报 `Not allowed to attach to process`。**`sudo`、本机 GUI Terminal、TCC「开发者工具」都不能绕过** |
+| `disabled` | ✅ `sudo` 即可（Terminal / SSH / LaunchDaemon 都行） |
+
+原理：目标 App 有 hardened runtime 且无 `com.apple.security.get-task-allow` 时，taskgated 只允许三种情况拿到 task port：平台二进制（Apple 自有）、目标带 `get-task-allow`、**SIP 已关闭**。root 本身不是通行证；TCC「开发者工具」只管带 `get-task-allow` 的调试构建。
+
+→ 唯一干净解法：恢复模式 `csrutil disable` → 取钥 → 立刻 `csrutil enable`（wx-cli 不改 WeChat.app，无需重签）。
 
 ### 实测数据
 
-| 机器 | macOS | WeChat 签名 | 本机 Terminal sudo | SSH sudo |
-|------|-------|------------|-------------------|---------|
-| MacBook (macOS 15.x) | 15.x | **ad-hoc** (防撤回补丁) | ✅ | ✅ |
-| Mac mini (Catalina) | 10.15.8 | Apple 官方 runtime | ✅ | ❌ |
-| MacBook Pro (Big Sur) | 11.1 | Apple 官方 runtime | ✅ | ❌ |
+| 机器 | macOS | WeChat 签名 | SIP | 结果 |
+|------|-------|------------|-----|------|
+| MacBook Air（本仓库实测） | 27.2 | App Store 官方 runtime，无 `get-task-allow` | **enabled** | ❌ `kr=5`；`sudo`、`lldb -p`、开发者模式已启用也全部被拒 |
+| 同上 | 27.2 | 同上 | **disabled** | ✅ `sudo` 可 `task_for_pid`，`lldb -p` attach 成功 |
+| MacBook | 15.x | **ad-hoc**（防撤回补丁） | enabled | ✅ |
+| Mac mini / MacBook Pro（历史记录，**未记录 SIP 状态**） | 10.15.8 / 11.1 | Apple 官方 runtime | 未记录 | ✅（若复现失败，先查 `csrutil status`） |
 
-### SSH 下穷举过的所有方法（Apple 签名时全部失败）
+### 远程 / 无 GUI 环境（Apple 签名时全部失败）
+
+> 下表这些失败与「是不是 SSH」无关，根因都是 **SIP 开启 + hardened runtime**。SIP 关闭后，SSH 里的 `sudo` 同样能取钥。
 
 | 方法 | 结果 | 错误信息 |
 |------|------|---------|
@@ -88,7 +91,11 @@ taskgated 检查流程:
 
 ## 二、codesign 权限（重签名微信 App）
 
-如果微信是 Apple 官方签名，需要重签名为 ad-hoc 来解锁 SSH 提取。
+> ⚠️ 先读：重签**不再是**推荐路径。Apple 官方签名包的首选解法是**临时关闭 SIP**（见 §一），
+> 取完立刻恢复，不改变微信的 code identity，也就不会引发本文后面描述的 TCC/container 弹窗。
+> 只有在「不能关闭 SIP」且能接受重签副作用时，才用本节的方法。
+
+如果微信是 Apple 官方签名、且你选择走重签路线，重签为 ad-hoc 后即可在任意上下文（含 SSH）用 `sudo` 取钥。
 
 ### 问题：SSH 下 codesign 可能失败
 
@@ -170,7 +177,7 @@ open /Applications/WeChat.app
 |------|-----------|-----------------|
 | 读取微信数据库文件 | 文件系统权限（通常有） | 无 |
 | `task_for_pid` (ad-hoc App) | sudo | 无 |
-| `task_for_pid` (Apple 签名 App) | sudo + TCC DeveloperTool | **不可行**，必须本机 Terminal |
+| `task_for_pid` (Apple 签名 App) | sudo + **SIP 关闭**（TCC 开发者工具不能代替） | SIP 关闭后 SSH 也可行 |
 | `codesign` 重签名 App | sudo + FDA | SSH 需添加 sshd + sshd-keygen-wrapper 到 FDA |
 | 修改 TCC.db | sudo + 关闭 SIP | **不推荐** |
 
@@ -190,10 +197,10 @@ open /Applications/WeChat.app
 | 误区 | 真相 |
 |------|------|
 | "需要给终端完全磁盘访问才能调试" | ❌ FDA 控制文件访问，不控制进程调试 |
-| "需要给终端开发者工具权限" | ⚠️ 仅当目标 App 有 hardened runtime 时才需要 |
-| "SSH 下永远无法提取密钥" | ❌ 目标 App 是 ad-hoc 签名时，SSH sudo 可以 |
-| "macOS 版本决定了能否 SSH 调试" | ❌ 主要取决于目标 App 的签名状态 |
-| "SIP 阻止了调试微信" | ❌ SIP 只保护系统进程，微信不受 SIP 保护 |
+| "需要给终端开发者工具权限" | ❌ 对 hardened runtime 且无 `get-task-allow` 的 App 无效（实测 macOS 27.2：开发者模式已启用仍被拒） |
+| "SSH 下永远无法提取密钥" | ❌ 目标 App 是 ad-hoc 签名，或 SIP 已关闭时，SSH sudo 可以 |
+| "macOS 版本决定了能否 SSH 调试" | ❌ 主要取决于目标 App 的签名状态 + SIP |
+| "SIP 阻止了调试微信" | ✅ 事实就是 SIP：SIP 开启时内核拒绝给 hardened runtime 第三方 App 的 task port；关闭后同样命令即可成功 |
 | "加了 sshd 到 FDA 就行" | ❌ 还需要加 `sshd-keygen-wrapper`，且要重连 SSH |
 | "微信开着也能重签名" | ❌ 运行中的 binary/dylib 被占用，codesign 会失败 |
 
@@ -313,9 +320,11 @@ codesign --force --deep --sign - /Applications/WeChat.app
 
 彻底不弹：
 - 把 `/Applications/WeChat.app` 恢复成官方签名（重装官方 WeChat 包），不再执行 `codesign --force --deep --sign -`
-- 这一步只是放弃**当前依赖 ad-hoc 重签的默认路径**，并不等于放弃 macOS memory-scan：在本机 GUI Terminal 下、对 Terminal.app 授予「开发者工具」TCC 权限后，`task_for_pid` 对 Apple 官方签名（hardened runtime）的 WeChat 应当仍能走通——参考 §一 实测表里的"Apple 签名 + 本机 Terminal sudo = ✅"
-- ⚠️ 实测覆盖范围说明：§一 实测表里 "Apple 签名 + 本机 Terminal sudo ✅" 的两条实证只覆盖 macOS 10.15 (Catalina) 与 11.1 (Big Sur)；macOS 14 (Sonoma) / 15 (Sequoia) 上是否仍走通**未在本项目内实测**。如果你按这条路恢复官方签名后发现 init 走不通，请回到重签路径并接受本节描述的弹窗副作用
-- 真正受限的场景是 SSH 远程 + Apple 签名 WeChat：`sshd` 拿不到 TCC 开发者工具授权，这时才必须走重签路径
+- 这一步只是放弃**依赖 ad-hoc 重签**这条路；代价是需要临时关 SIP：
+  - 官方签名（hardened runtime、无 `get-task-allow`）的 WeChat 在 **SIP 开启时无法** `task_for_pid` / attach（本仓库实测 macOS 27.2：`sudo`、`lldb -p`、开发者模式已启用也全部被拒）
+  - 正确做法：恢复模式 `csrutil disable` → `sudo wx init --hook-seconds 0`（缺冷分片再加 `sudo wx key extract --hook-seconds 60 --skip-scan`）→ 恢复模式 `csrutil enable`
+  - 这样既能取钥，也不会产生 code identity 变化引起的弹窗；日常命令本来就不需要 `task_for_pid`
+- 早期文档里「Apple 签名 + 本机 Terminal sudo = ✅」的历史记录没有记录 SIP 状态，不能当作「只需 TCC 授权」的依据；以「签名 + SIP」两项为准。
 
 长期方向：
 - 这条副作用的真正修复是把 `wx init` 重新设计成 `safe → assisted → invasive fallback` 三层：默认不动 WeChat，只有在前两条都不可行时才走 ad-hoc 重签，并先打出完整副作用清单让用户显式确认。在那之前，这是已知 trade-off。

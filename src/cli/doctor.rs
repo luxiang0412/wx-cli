@@ -55,8 +55,9 @@ pub fn cmd_doctor(json: bool, fix: bool) -> Result<()> {
         } else {
             println!(
                 "\n存在未通过项。补密钥：{}\n\
-                 （本机 GUI Terminal + 等待时打开相关聊天；SIP 无需关闭）",
-                config::RECOMMENDED_KEY_EXTRACT
+                 （官方 Hardened Runtime / App Store 包需临时 csrutil disable；\
+                 等待期间按缺库提示在微信里打开对应功能）",
+                config::RECOMMENDED_HOOK_FILL
             );
         }
     }
@@ -85,10 +86,13 @@ fn run_checks() -> Vec<Check> {
             .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
             .unwrap_or_default();
         let detail = if text.is_empty() {
-            "未知（取钥不依赖关闭 SIP；请用本机 Terminal + sudo）".into()
+            "未知（取钥是否需要关 SIP 取决于微信签名）".into()
+        } else if text.contains("disabled") {
+            format!("{} — 可取钥（官方签名包）；取完建议在恢复模式 csrutil enable", text.trim())
         } else {
             format!(
-                "{} — 取钥看 task_for_pid/TCC，不依赖关 SIP",
+                "{} — 官方 Hardened Runtime / App Store 版微信会拒绝 task_for_pid 与 lldb attach；\
+                 需临时 csrutil disable 取钥（ad-hoc 包不受影响）",
                 text.trim()
             )
         };

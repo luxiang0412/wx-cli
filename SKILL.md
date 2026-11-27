@@ -27,10 +27,12 @@ description: "wx-cli — 从本地微信数据库查询聊天记录、联系人�
 
 ### macOS 新用户注意（常见误区）
 
-- **不需要关闭 SIP**
-- **不需要**预先 `codesign` / ad-hoc 重签 WeChat（默认路径不改 WeChat.app）
-- **需要**本机 **GUI Terminal**（Terminal.app / iTerm 等），不要用 SSH 做首次 init
-- 系统若弹出「开发者工具」权限，请允许；也可到「系统设置 → 隐私与安全性 → 开发者工具」勾选终端
+- **看签名决定要不要关 SIP**：`codesign -dvv /Applications/WeChat.app 2>&1 | grep -E "Signature|flags"`
+  - `flags=0x2(adhoc)`：`sudo` 即可，SIP 可以开着
+  - `flags=0x10000(runtime)`（App Store / 官方包）：SIP 开启时内核会拒绝 `task_for_pid` 与 lldb attach，**root 也不行**，需临时 `csrutil disable`（取完立刻 `csrutil enable`）
+- **不需要**预先 `codesign` / ad-hoc 重签 WeChat（wx-cli 不会改 WeChat.app）
+- 微信必须**已登录并在运行**；首次 init 用 `sudo`
+- 「开发者工具」TCC 授权**不是** hardened runtime 包的解法（开发者模式已开也会被拒绝）
 
 ---
 
@@ -80,7 +82,7 @@ sudo wx key extract --hook-seconds 90
 
 `wx init` 会：检测数据目录 → 内存扫描 + LLDB hook 取 per-DB 密钥 → 写入 `~/.wx-cli/config.json` 与 `all_keys.json`。
 
-**不要**默认执行 `codesign --force --deep --sign - /Applications/WeChat.app`：会打乱 TCC，导致截图/公众号等权限异常。仅 SSH 等无 GUI 场景下 attach 失败时才考虑有副作用的重签。
+**不要**执行 `codesign --force --deep --sign - /Applications/WeChat.app`：会打乱 TCC（截图/公众号权限异常等）。官方签名包的正确解法是**临时关闭 SIP**（`csrutil disable` → 取钥 → `csrutil enable`），重签只作为「不能关 SIP」时的最后手段。
 
 ### Linux
 
@@ -359,12 +361,13 @@ CHAT 参数支持昵称、备注名、微信 ID，模糊匹配。不确定准确
 
 ## 常见问题
 
-**是不是必须关 SIP？**：不是。SIP 开着即可；init 用本机 Terminal + sudo。
+**是不是必须关 SIP？**：看微信签名。`flags=0x2(adhoc)` 不用；`flags=0x10000(runtime)`（App Store / 官方包，无 `get-task-allow`）必须**临时**关（恢复模式 `csrutil disable` → 取钥 → `csrutil enable`）。TCC「开发者工具」不能代替。
+
+**微信重启后密钥失效 / 新分片没 key**：`sudo wx key extract --hook-seconds 60 --skip-scan`（微信必须正在运行；每轮只做一类操作，输出会列出每个缺库该做什么）。hook 期间微信会卡顿（每页解密都命中断点），8 秒无新 key 会自动 detach。
 
 **是不是必须 ad-hoc 重签微信？**：默认不需要。只有 SSH / 无 GUI 且 attach 失败时才考虑，且有副作用。
 
 **微信重启后密钥失效 / 新分片没 key**：重新运行 `sudo wx key extract --hook-seconds 90`（微信必须正在运行；等待期间点开相关聊天）。
-
 **daemon 无响应**：`wx daemon stop` 后重新调用任意命令自动重启。
 
 **找不到聊天**：用 `wx contacts --query` 确认昵称/备注名，或用微信 ID 直接查询。

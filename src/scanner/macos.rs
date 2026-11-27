@@ -1,16 +1,18 @@
 /// macOS WeChat 进程内存密钥扫描器
 ///
-/// 两阶段提取（**都不依赖关闭 SIP**；SIP 保护的是系统组件，不是读微信内存的开关）：
-/// 1. **内存扫描**（需要 `task_for_pid`：通常 = 本机 GUI Terminal + sudo + 开发者工具 TCC）
+/// 两阶段提取（能否成功取决于微信的代码签名，见下）：
+/// 1. **内存扫描**（`task_for_pid`）
 ///    - 搜索 `x'<64hex_key><32hex_salt>'` 传统 WCDB 缓存格式
 ///    - 按每个 DB 的 16-byte salt 在堆中找相邻 32-byte raw key
 /// 2. **LLDB hook**（补齐冷分片密钥：用户滚动/打开会话时触发 DB 打开）
 ///    - attach 到 WeChat，hook CommonCrypto `CCCryptorCreate` 等
 ///    - 捕获 32-byte AES key，用 SQLCipher 4 HMAC 与磁盘 DB 匹配
-///    - Hardened Runtime 官方包建议 sudo；部分官网包本身 ad-hoc，用户态 LLDB 即可
 ///
-/// 官方 Hardened Runtime 包在本机 GUI Terminal + sudo 下通常可 `task_for_pid`；
-/// 部分官网包本身就是 ad-hoc，无需也不应再重签。
+/// 权限矩阵（macOS 10.15+）：
+/// - **ad-hoc 签名**（装过防撤回等修改）：`sudo` 即可，SIP 开着也行。
+/// - **官方 Hardened Runtime / App Store 包**（`flags=0x10000(runtime)` 且无
+///   `get-task-allow`）：SIP 开启时内核会拒绝 `task_for_pid`（`kr=5`）和 lldb attach，
+///   root 也不行，TCC「开发者工具」不改变这一点；唯一干净解法是临时 `csrutil disable`。
 use anyhow::{bail, Context, Result};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -92,6 +94,25 @@ extern "C" {
 }
 
 /// 查找 WeChat 进程的 PID
+/// 等微信进程出现（用于“先挂 hook，再启动微信”的冷启动场景）。
+pub fn wait_for_wechat_pid(timeout_secs: u64) -> Result<libc::pid_t> {
+    let started = std::time::Instant::now();
+    eprintln!("等待微信进程启动（最多 {}s）…", timeout_secs);
+    loop {
+        if let Some(pid) = find_wechat_pid() {
+            eprintln!("发现微信 PID {}，立即 attach", pid);
+            return Ok(pid);
+        }
+        if started.elapsed() >= Duration::from_secs(timeout_secs) {
+            bail!(
+                "{}s 内没检测到微信进程。请保持微信运行后重试，或把 --wait-for-wechat 调大。",
+                timeout_secs
+            );
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
 fn find_wechat_pid() -> Option<libc::pid_t> {
     // 使用 pgrep -x WeChat 查找（与 C 版本一致）
     let output = std::process::Command::new("pgrep")
@@ -110,16 +131,18 @@ pub const DEFAULT_HOOK_SECONDS: u64 = 45;
 
 #[allow(dead_code)]
 pub fn scan_keys(db_dir: &Path) -> Result<Vec<KeyEntry>> {
-    scan_keys_with_options(db_dir, DEFAULT_HOOK_SECONDS, true, &[])
+    scan_keys_with_options(db_dir, DEFAULT_HOOK_SECONDS, true, &[], false)
 }
 
 /// `hook_seconds == 0` 时跳过 LLDB hook；`auto_hook` 为 false 时即使匹配不全也不 hook。
 /// `known` 为已有仍有效的密钥，用于判断是否还需要 hook 补齐。
+/// `skip_memory_scan` 为 true 时跳过阶段 1（补冷分片时每轮重扫 GB 级内存纯属浪费）。
 pub fn scan_keys_with_options(
     db_dir: &Path,
     hook_seconds: u64,
     auto_hook: bool,
     known: &[KeyEntry],
+    skip_memory_scan: bool,
 ) -> Result<Vec<KeyEntry>> {
     let is_root = unsafe { libc::geteuid() } == 0;
 
@@ -152,7 +175,18 @@ pub fn scan_keys_with_options(
     let mut seen_extra: HashSet<String> = HashSet::new();
 
     // ── Phase 1: 进程内存扫描（需要 task_for_pid） ─────────────────────
-    if is_root {
+    if skip_memory_scan {
+        eprintln!("跳过内存扫描（--skip-scan）：直接用已有密钥 + LLDB hook 补齐");
+        if !is_root && !matches!(signature, SignatureKind::AdHoc) {
+            eprintln!("  提示: LLDB hook 仍需要 root（sudo）");
+        }
+        if hook_seconds == 0 || !auto_hook {
+            bail!(
+                "跳过了内存扫描但没有启用 LLDB hook，不会有任何新密钥。\n\
+                 补冷分片请用：sudo wx key extract --hook-seconds 90 --skip-scan"
+            );
+        }
+    } else if is_root {
         let task = obtain_task_port(pid, signature)?;
         eprintln!("Got task port: {}", task);
         eprintln!("扫描进程内存寻找密钥（x'hex' + salt 邻接）...");
@@ -239,6 +273,10 @@ pub fn scan_keys_with_options(
                     .map(|(s, n)| ((*s).clone(), (*n).clone()))
                     .collect();
                 let hooked_entries = match_key_hexes(db_dir, &hooked, &[], &missing_salts);
+                eprintln!(
+                    "其中 {} 个 key 能解开此前缺失的库",
+                    hooked_entries.len()
+                );
                 let mut by_name: std::collections::BTreeMap<String, KeyEntry> = entries
                     .into_iter()
                     .map(|e| (e.db_name.clone(), e))
@@ -267,10 +305,11 @@ pub fn scan_keys_with_options(
     // 兼容旧返回路径：若完全失败且非 root，给出清晰错误
     if entries.is_empty() && !is_root && !matches!(signature, SignatureKind::AdHoc) {
         bail!(
-            "未能提取任何密钥。请从本机 Terminal 运行：\n\
-             {}\n\
-             等待期间在微信中打开/滚动相关聊天以触发冷分片加载。\n\
-             SIP 无需关闭；不要预先 ad-hoc 重签官方包。",
+            "未能提取任何密钥。官方 Hardened Runtime / App Store 包需要 root 且临时关 SIP：\n\
+             1) 进恢复模式执行 csrutil disable 并重启\n\
+             2) 保持微信登录并运行：{}\n\
+             3) 取完回到恢复模式 csrutil enable\n\
+             卡在 task_for_pid/attach 说明 SIP 仍开着；不要预先 ad-hoc 重签官方包。",
             crate::config::RECOMMENDED_KEY_EXTRACT_HINT
         );
     }
@@ -287,21 +326,22 @@ fn obtain_task_port(pid: libc::pid_t, signature: SignatureKind) -> Result<mach_p
     }
     let advice = match signature {
         SignatureKind::AdHoc => {
-            "当前 WeChat 已是 ad-hoc，重复签名没有帮助。请确认命令来自本机 GUI \
-             Terminal，并在系统提示时允许「开发者工具」权限。"
+            "当前 WeChat 已是 ad-hoc，重复签名没有帮助。请确认以 sudo 运行。\n\
+             若仍失败，检查 SELinux/EDR 类安全软件是否拦截了 task_for_pid。"
         }
         SignatureKind::HardenedRuntime => {
-            "当前 WeChat 是官方 Hardened Runtime 签名。请从本机 GUI Terminal \
-             重试，并在「隐私与安全性 → 开发者工具」中允许该 Terminal。只有 SSH \
-             等无 GUI 场景仍被拒绝时，才考虑有副作用的 ad-hoc 重签。"
+            "当前 WeChat 是官方 Hardened Runtime / App Store 签名（无 get-task-allow）。\n\
+             在 SIP 开启时内核会拒绕 task_for_pid，root 也不行，TCC「开发者工具」不会改变这一点。\n\
+             可行路径：临时 csrutil disable（恢复模式）→ sudo wx init / key extract → csrutil enable。"
         }
         SignatureKind::Unknown => {
-            "请从本机 GUI Terminal 重试，并检查「隐私与安全性 → 开发者工具」权限。"
+            "请确认微信正在运行且已登录；仍失败时按 Hardened Runtime 包处理（临时关闭 SIP）。"
         }
     };
     bail!(
         "task_for_pid 失败 (kr={})。\n{}\n\
-         SIP 无需关闭；wx-cli 不会自动修改 WeChat.app。",
+         csrutil status 显示 enabled 且微信为官方签名时，关闭 SIP 是必要步骤；\
+         wx-cli 不会自动修改 WeChat.app。",
         kr,
         advice
     )
@@ -492,12 +532,15 @@ fn hook_keys_via_lldb(pid: libc::pid_t, seconds: u64, allow_user: bool) -> Resul
             let _ = std::fs::set_permissions(&keys_path, std::fs::Permissions::from_mode(0o600));
         }
     }
+    // 静默窗口：断点会让微信明显卡顿，所以一旦不再有新 key 就提前 detach。
+    let quiet_seconds = (seconds / 4).clamp(10, 20);
     std::fs::write(
         &script_path,
         lldb_hook_script(
             keys_path.to_string_lossy().as_ref(),
             done_path.to_string_lossy().as_ref(),
             seconds,
+            quiet_seconds,
         ),
     )?;
 
@@ -514,50 +557,106 @@ fn hook_keys_via_lldb(pid: libc::pid_t, seconds: u64, allow_user: bool) -> Resul
         &format!("command script import {}", script_path.display()),
         "-o",
         "process continue",
+        // 下面两条只有在 process continue 被 SIGINT 打断后才会执行：
+        // 让 lldb 自己走 detach 流程，避免外部 kill 把微信留在暂停态
+        "-o",
+        "process detach",
+        "-o",
+        "quit",
     ]);
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::null());
     cmd.stderr(Stdio::piped());
 
-    eprintln!("LLDB: {} -p {} （等待 {}s，到期自动 detach）", lldb.display(), pid, seconds);
+    eprintln!(
+        "LLDB: {} -p {} （最多 {}s；{}s 无新 key 自动 detach）",
+        lldb.display(),
+        pid,
+        seconds,
+        quiet_seconds
+    );
+    eprintln!(
+        "注意：断点命中期间微信会明显卡顿（每解密一页触发一次）。\
+         打开会话/图片等操作时短暂卡顿属正常。"
+    );
     let mut child = cmd.spawn().context("启动 lldb 失败")?;
 
     // 多等几秒给 detach/quit 收尾
-    let wait_budget = Duration::from_secs(seconds + 15);
+    let wait_budget = Duration::from_secs(seconds + 20);
     let started = std::time::Instant::now();
+    let mut child_failed: Option<String> = None;
+    let mut captured_seen = 0usize;
+    let mut last_report = std::time::Instant::now();
     loop {
         if done_path.exists() {
-            // 给 quit 一点时间
-            std::thread::sleep(Duration::from_millis(500));
-            let _ = child.try_wait();
             break;
         }
         if let Some(status) = child.try_wait()? {
-            if !status.success() && !keys_path.exists() {
+            let wrote_nothing = std::fs::metadata(&keys_path)
+                .map(|m| m.len() == 0)
+                .unwrap_or(true);
+            if !status.success() && wrote_nothing {
                 let mut stderr = String::new();
                 if let Some(mut s) = child.stderr.take() {
                     use std::io::Read;
                     let _ = s.read_to_string(&mut stderr);
                 }
-                let _ = std::fs::remove_dir_all(&tmp_dir);
-                bail!(
+                child_failed = Some(format!(
                     "lldb 退出异常: {} {}",
                     status,
                     stderr.chars().take(400).collect::<String>()
-                );
+                ));
             }
             break;
         }
         if started.elapsed() > wait_budget {
-            eprintln!("LLDB 超时，尝试终止…");
-            let _ = child.kill();
-            let _ = child.wait();
+            eprintln!("到达等待上限，通知 lldb detach…");
             break;
+        }
+        if last_report.elapsed() >= Duration::from_secs(2) {
+            let n = std::fs::read_to_string(&keys_path)
+                .map(|c| {
+                    c.lines()
+                        .filter(|l| l.trim().len() == 64 && l.trim().chars().all(|ch| ch.is_ascii_hexdigit()))
+                        .count()
+                })
+                .unwrap_or(0);
+            if n > captured_seen {
+                eprintln!("  已捕获 {} 个 32-byte key…", n);
+                captured_seen = n;
+            }
+            last_report = std::time::Instant::now();
         }
         std::thread::sleep(Duration::from_millis(250));
     }
-    // 确保子进程回收
+    // 统一收尾：SIGINT 打断 "process continue"，让 lldb 自己跑 detach/quit；
+    // 只有它不响应逐级信号时才强杀（强杀可能把微信留在暂停态，后面再兜底 SIGCONT）。
+    let wait_exit = |child: &mut std::process::Child, secs: u64| -> Result<()> {
+        let grace = std::time::Instant::now();
+        while child.try_wait()?.is_none() && grace.elapsed() < Duration::from_secs(secs) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Ok(())
+    };
+    if child.try_wait()?.is_none() {
+        let _ = signal_child(&child, libc::SIGINT);
+        wait_exit(&mut child, 4)?;
+    }
+    if child.try_wait()?.is_none() {
+        eprintln!("lldb 未响应 detach，发送 SIGTERM…");
+        let _ = signal_child(&child, libc::SIGTERM);
+        wait_exit(&mut child, 4)?;
+    }
+    if child.try_wait()?.is_none() {
+        let _ = child.kill();
+    }
     let _ = child.wait();
+    // 兜底：调试器退出时可能把目标留在暂停态（STAT 带 T），微信会看起来“卡死”
+    ensure_target_resumed(pid);
+    if let Some(msg) = child_failed {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        bail!("{}", msg);
+    }
 
     let content = std::fs::read_to_string(&keys_path).unwrap_or_default();
     let mut keys = Vec::new();
@@ -573,6 +672,37 @@ fn hook_keys_via_lldb(pid: libc::pid_t, seconds: u64, allow_user: bool) -> Resul
     }
     let _ = std::fs::remove_dir_all(&tmp_dir);
     Ok(keys)
+}
+
+/// 调试器异常退出可能让目标进程停在暂停态（`ps` 的 STAT 带 `T`），
+/// 此时微信界面会假死。检测到就补一个 SIGCONT。
+fn ensure_target_resumed(pid: libc::pid_t) {
+    let out = Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output();
+    let stat = out
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    if stat.contains('T') {
+        let rc = unsafe { libc::kill(pid, libc::SIGCONT) };
+        if rc == 0 {
+            eprintln!("[wx-cli] 检测到微信被留在暂停态，已发送 SIGCONT 恢复");
+        } else {
+            eprintln!(
+                "[wx-cli] 微信仍处于暂停态，请手动执行：kill -CONT {}",
+                pid
+            );
+        }
+    }
+}
+
+fn signal_child(child: &std::process::Child, sig: libc::c_int) -> std::io::Result<()> {
+    let rc = unsafe { libc::kill(child.id() as libc::pid_t, sig) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
 }
 
 fn find_lldb() -> Option<PathBuf> {
@@ -603,7 +733,7 @@ fn find_lldb() -> Option<PathBuf> {
     None
 }
 
-fn lldb_hook_script(keys_path: &str, done_path: &str, seconds: u64) -> String {
+fn lldb_hook_script(keys_path: &str, done_path: &str, seconds: u64, quiet_seconds: u64) -> String {
     // arm64 ABI:
     //   CCCryptorCreate(op, alg, options, key, keyLength, iv, cryptorRef)
     //     x3=key, x4=keyLength
@@ -612,13 +742,17 @@ fn lldb_hook_script(keys_path: &str, done_path: &str, seconds: u64) -> String {
     format!(
         r#"# auto-generated by wx-cli
 import lldb
+import os
 import threading
 import time
 
 OUT = r"{keys_path}"
 DONE = r"{done_path}"
 SECONDS = {seconds}
+QUIET = {quiet_seconds}
 captured = set()
+START = time.time()
+LAST = [time.time()]
 _debugger = None
 
 def _save(hx):
@@ -639,6 +773,7 @@ def _try_read(process, key_ptr, key_len):
     if hx in captured:
         return
     captured.add(hx)
+    LAST[0] = time.time()
     print("[wx-cli hook] key " + hx, flush=True)
     _save(hx)
 
@@ -664,17 +799,32 @@ def on_cc(frame, bp_loc, _dict):
     return False
 
 def _finish():
-    time.sleep(SECONDS)
-    try:
-        if _debugger is not None:
-            _debugger.HandleCommand("process detach")
-            _debugger.HandleCommand("quit")
-    except Exception as e:
-        print("[wx-cli hook] detach err " + str(e), flush=True)
+    # 有 key 之后一旦静默 QUIET 秒就收工，避免让微信长时间卡顿
+    while True:
+        now = time.time()
+        if now - START >= SECONDS:
+            break
+        if captured and now - LAST[0] >= QUIET:
+            print("[wx-cli hook] 静默 %ds 无新 key，提前 detach" % QUIET, flush=True)
+            break
+        time.sleep(0.3)
     try:
         open(DONE, "w").write("ok\n")
-    except Exception:
-        pass
+    except Exception as e:
+        print("[wx-cli hook] done err " + str(e), flush=True)
+    # 用 SBProcess.Detach 直接走 API：从后台线程调 HandleCommand("process detach") 会卡死。
+    # detach 成功后立刻退出 lldb，目标进程随即恢复运行。
+    try:
+        target = lldb.debugger.GetSelectedTarget()
+        proc = target.GetProcess() if target.IsValid() else None
+        if proc is not None and proc.IsValid():
+            err = lldb.SBError()
+            proc.Detach(err)
+            if not err.Success():
+                print("[wx-cli hook] detach err: " + err.GetCString(), flush=True)
+    except Exception as e:
+        print("[wx-cli hook] detach exception: " + str(e), flush=True)
+    os._exit(0)
 
 def __lldb_init_module(debugger, _internal_dict):
     global _debugger

@@ -63,6 +63,12 @@ enum Commands {
         /// 在等待期间打开微信会话可捕获 per-DB AES key。
         #[arg(long)]
         hook_seconds: Option<u64>,
+        /// 跳过进程内存扫描（已有密钥时补冷分片用，省掉 GB 级重扫）
+        #[arg(long)]
+        skip_scan: bool,
+        /// macOS: 先等微信进程出现再 attach（配合冷启动：先跑命令，再打开微信）
+        #[arg(long, value_name = "SECS")]
+        wait_for_wechat: Option<u64>,
     },
     /// 列出最近会话
     Sessions {
@@ -391,6 +397,12 @@ enum KeyAction {
     Extract {
         #[arg(long)]
         hook_seconds: Option<u64>,
+        /// 跳过进程内存扫描（只跑 LLDB hook，补冷分片时用）
+        #[arg(long)]
+        skip_scan: bool,
+        /// 先等微信进程出现再 attach（冷启动流程：命令先挂着，再启动微信）
+        #[arg(long, value_name = "SECS")]
+        wait_for_wechat: Option<u64>,
     },
     /// 列出 all_keys.json 中的密钥
     List {
@@ -456,7 +468,9 @@ fn dispatch(cli: Cli) -> Result<()> {
         Commands::Init {
             force,
             hook_seconds,
-        } => init::cmd_init(force, hook_seconds),
+            skip_scan,
+            wait_for_wechat,
+        } => init::cmd_init(force, hook_seconds, skip_scan, wait_for_wechat),
         Commands::Sessions { limit, json } => sessions::cmd_sessions(
             limit,
             OutputOpts {
@@ -638,7 +652,11 @@ fn dispatch(cli: Cli) -> Result<()> {
         Commands::Daemon { cmd } => daemon_cmd::cmd_daemon(cmd),
         Commands::Doctor { json, fix } => doctor::cmd_doctor(json, fix),
         Commands::Key { action } => match action {
-            KeyAction::Extract { hook_seconds } => key_cmd::cmd_key_extract(hook_seconds),
+            KeyAction::Extract {
+                hook_seconds,
+                skip_scan,
+                wait_for_wechat,
+            } => key_cmd::cmd_key_extract(hook_seconds, skip_scan, wait_for_wechat),
             KeyAction::List { json, show_secrets } => key_cmd::cmd_key_list(json, show_secrets),
             KeyAction::Set { db, enc_key } => key_cmd::cmd_key_set(&db, &enc_key),
         },
